@@ -21,7 +21,7 @@ from triage.ui.window import Window
 
 parser = argparse.ArgumentParser()
 parser.add_argument("folder", type=Path)
-parser.add_argument("pages", nargs="+", help="page ids, or symptom:<id>")
+parser.add_argument("pages", nargs="+", help="page ids, symptom:<id>, or all")
 parser.add_argument("--demo", default="old-laptop", choices=demo.SCENARIOS)
 parser.add_argument("--theme", default="amoled")
 parser.add_argument("--size", default="1160x720")
@@ -39,7 +39,7 @@ engine.take_logs(sampler.logs())
 engine.take(sampler.sample(time.time()))
 engine.take(sampler.sample(time.time() + 1))
 options.folder.mkdir(parents=True, exist_ok=True)
-for name in options.pages:
+for name in window._pages if options.pages == ["all"] else options.pages:
     page, _, symptom = name.partition(":")
     window.open_page(page if not symptom else "checkup")
     if symptom:

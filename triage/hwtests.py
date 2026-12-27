@@ -7,6 +7,7 @@ Each test takes a progress callback `(fraction, message, reading)` and a
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import os
 import random
 import shutil
@@ -43,6 +44,28 @@ def _cpu_temp() -> tuple[float | None, float]:
     return (hottest.value, hottest.crit or 100.0) if hottest else (None, 100.0)
 
 
+def _cpu_freq():
+    try:
+        return psutil.cpu_freq()
+    except (OSError, NotImplementedError):  # some virtual machines
+        return None
+
+
+def _write(handle: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(handle, view):]
+
+
+def _read(handle: int, size: int) -> bytes:
+    """All of it: a short read must not pass for damaged data."""
+    parts = []
+    while size and (part := os.read(handle, size)):
+        parts.append(part)
+        size -= len(part)
+    return b"".join(parts)
+
+
 def cpu(progress: Progress, cancelled: threading.Event, seconds: float = 45) -> TestResult:
     """Loads every core and checks each result against a known answer."""
     block = bytes(range(256)) * 4096
@@ -68,7 +91,7 @@ def cpu(progress: Progress, cancelled: threading.Event, seconds: float = 45) -> 
             if cancelled.wait(0.5):
                 raise Cancelled
             now, _ = _cpu_temp()
-            freq = psutil.cpu_freq()
+            freq = _cpu_freq()
             if freq:
                 freqs.append(freq.current)
             if now is not None:
@@ -147,8 +170,12 @@ def disk(progress: Progress, cancelled: threading.Event, folder: Path | None = N
     folder = folder or cache_dir()
     folder.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(folder).free < megabytes * MB * 3:
-        return _finish("disk", Severity.WARN, "Not enough free space to test the drive", [("Needed", fmt.size(megabytes * MB * 3))])
+        return _finish("disk", Severity.UNKNOWN, "Not enough free space to test the drive", [("Needed", fmt.size(megabytes * MB * 3))])
     path, chunk = folder / f"drive-test-{os.getpid()}.bin", 4 * MB
+    for old in folder.glob("drive-test-*.bin"):  # left by a run that was killed
+        owner = old.stem.rsplit("-", 1)[-1]
+        if owner == str(os.getpid()) or not (owner.isdigit() and psutil.pid_exists(int(owner))):
+            old.unlink(missing_ok=True)
     chunks = megabytes * MB // chunk
     drop = getattr(os, "posix_fadvise", None)
     digests, write_time, read_time, waits, damaged = [], 0.0, 0.0, [], 0
@@ -160,7 +187,7 @@ def disk(progress: Progress, cancelled: threading.Event, folder: Path | None = N
             data = os.urandom(chunk)
             digests.append(hashlib.blake2b(data).digest())
             began = time.perf_counter()
-            os.write(handle, data)
+            _write(handle, data)
             if index % 4 == 3:  # otherwise the system flushes for free while the clock is stopped
                 os.fsync(handle)
             write_time += time.perf_counter() - began
@@ -176,7 +203,7 @@ def disk(progress: Progress, cancelled: threading.Event, folder: Path | None = N
             if cancelled.is_set():
                 raise Cancelled
             began = time.perf_counter()
-            data = os.read(handle, chunk)
+            data = _read(handle, chunk)
             read_time += time.perf_counter() - began
             damaged += hashlib.blake2b(data).digest() != digests[index]
             progress(0.5 + 0.4 * index / chunks, "Reading it back", None)
@@ -218,7 +245,11 @@ def network(progress: Progress, cancelled: threading.Event) -> TestResult:
     if gateway is None:
         return _finish("network", Severity.CRIT, "Not connected to a router", [("Router", "none found")])
     step(0.05, "Calling the router")
-    answer = run(["ping", "-c", "10", "-i", "0.2", "-W", "1", gateway[1]], 15)
+    try:
+        local = ipaddress.ip_address(gateway[1]).is_link_local
+        answer = run(["ping", "-c", "10", "-i", "0.2", "-W", "1", gateway[1] + (f"%{gateway[0]}" if local and ":" in gateway[1] else "")], 15)
+    except ValueError:  # a direct link has no router
+        answer = ""
     lost = next((float(w.rstrip("%")) for w in answer.replace(",", " ").split() if w.endswith("%")), None)
     timing = answer.rsplit("=", 1)[-1].split("/") if "min/avg/max" in answer else []
     details = [("Router replies", "no answer to ping" if lost in (None, 100.0) else f"{100 - lost:.0f}% answered")]
@@ -250,12 +281,14 @@ def network(progress: Progress, cancelled: threading.Event) -> TestResult:
     details.append(("Website name lookups", f"{len(lookups)} of {len(names)} worked"
                     + (f", {statistics.median(lookups):.0f} ms" if lookups else "")))
 
+    if not delays and lookups:
+        return _finish("network", Severity.WARN, "Names can be looked up, but 1.1.1.1 can't be reached. A firewall may block it", details)
     if not delays:
-        where = "The router answers, but the internet doesn't" if lost not in (None, 100.0) else "Neither the router nor the internet answers"
+        where = "The router answers, but the internet doesn't" if lost not in (None, 100.0) else "The internet doesn't answer, and neither does the router"
         return _finish("network", Severity.CRIT, where, details)
     if not lookups:
         return _finish("network", Severity.CRIT, "Connected, but website names can't be looked up", details)
-    if failures >= 2 or (lost is not None and 10 <= lost < 100):
+    if failures >= 2 or (lost is not None and 20 <= lost < 100):
         return _finish("network", Severity.WARN, "The connection is dropping data", details)
     if statistics.median(delays) > 200:
         return _finish("network", Severity.WARN, "The connection responds slowly", details)

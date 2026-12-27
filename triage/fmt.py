@@ -6,7 +6,7 @@ import time
 def _scale(value: float, base: float, units: tuple[str, ...]) -> str:
     value = float(value)
     for unit in units[:-1]:
-        if abs(value) < base:
+        if abs(value) < base - 0.5:  # so 999.7 doesn't become "1000"
             break
         value /= base
     else:

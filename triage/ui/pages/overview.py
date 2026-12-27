@@ -9,6 +9,8 @@ from ...model import Severity
 from ..base import Page, battery_state, level_tone
 from ..charts import Chart, Trace
 from ..widgets import Columns, FindingList, Mark, Panel, Row, button, column, dim, line, rule_line, set_tone, text
+from .checkup import tab_order
+from .findings import in_order
 
 
 class Strip(Row):
@@ -24,7 +26,7 @@ class Strip(Row):
         self.chart = Chart(height=46, axis=False, **chart)
         self._value = text("–", 22, 500, wrap=False, digits=True)
         self._value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self._value.setFixedWidth(104)
+        self._value.setFixedWidth(118)
         layout = line(left, self.chart, self._value, spacing=12)
         layout.setContentsMargins(10, 6, 10, 6)
         self.setLayout(layout)
@@ -69,14 +71,23 @@ class Overview(Page):
                 rows.addWidget(rule_line())
             rows.addWidget(strip)
         holder.setLayout(rows)
+        self._waiting = dim("Findings appear here after the first readings.", 13)
+        self._waiting.setContentsMargins(8, 0, 8, 6)
         self._findings = FindingList(self.window_.page_names, "Nothing needs your attention.")
+        self._findings.hide()
+        self._shown: list[str] = []
         self._findings.go.connect(self.window_.open_page)
-        self._findings.ignore.connect(lambda i: self.engine.set_ignored(i, True))
+        self._findings.ignore.connect(self._ignore)
         panel = Panel("What Triage found", "")
         panel.body.setContentsMargins(8, 14, 8, 10)
         panel.title.setContentsMargins(8, 0, 0, 0)
+        panel.body.addWidget(self._waiting)
         panel.body.addWidget(self._findings)
         self.body.addWidget(Columns(holder, panel, breakpoint=840, stretch=(3, 2), stack_order=(1, 0)))
+
+    def _ignore(self, finding_id: str) -> None:
+        self.engine.set_ignored(finding_id, True)
+        self.window_.say("Ignored. You can bring it back in Settings.")
 
     def refresh(self) -> None:
         engine, snap, series = self.engine, self.engine.snap, self.engine.series
@@ -91,10 +102,16 @@ class Overview(Page):
             self._verdict.setText(f"{fmt.plural(len(serious), 'thing')} {'needs' if len(serious) == 1 else 'need'} your attention")
         else:
             self._verdict.setText("No problems so far" if waiting else "This computer looks healthy")
-        left = len(engine.visible) - len(checked)
-        self._summary.setText(f"{len(checked)} checks done, {left} {'still waiting for readings or not possible here' if waiting else 'not possible here'}. "
-                              f"Running for {fmt.duration(snap.ts - snap.host.boot_time)}.")
+        left = sum(f.severity == Severity.UNKNOWN and f.id != "tests" for f in engine.visible)
+        rest = "" if not left else f", {left} still waiting" if waiting else f", {left} not possible here"
+        self._summary.setText(f"{fmt.plural(len(checked), 'check')} done{rest}. Running for {fmt.duration(snap.ts - snap.host.boot_time)}.")
+        self._waiting.hide()
+        self._findings.show()
         self._findings.set(problems)
+        shown = [f.id for f in problems]
+        if shown != self._shown:
+            self._shown = shown
+            tab_order(*self._strips.values(), *in_order(self._findings))
 
         start, end = snap.ts - 300, snap.ts
 

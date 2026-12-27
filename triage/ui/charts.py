@@ -21,8 +21,16 @@ class Trace:
     soft: bool = False
 
 
+def _gap(points: Points) -> float:
+    """How far apart two readings can be before the line between them would be made up."""
+    steps = sorted(b[0] - a[0] for a, b in zip(points, points[1:]))
+    return max(12.0, steps[len(steps) // 2] * 4 if steps else 0.0)
+
+
 class Chart(QWidget):
     """A reading over time. The line changes colour only above its warning level."""
+
+    EMPTY = "No readings yet"
 
     def __init__(self, show: Callable[[float], str] = fmt.pct, top: float | None = 100, warn: float | None = None,
                  crit: float | None = None, height: int = 150, axis: bool = True, name: str = "") -> None:
@@ -91,23 +99,35 @@ class Chart(QWidget):
         painter.setClipRect(area.adjusted(0, -2, 0, 2))
         for trace in sorted(self._traces, key=lambda t: not t.soft):
             path, fill = self._paths(trace.points, place, area)
-            color = QColor(colors.dim if trace.soft else colors.accent)
-            self._stroke(painter, path, None if trace.soft else fill, color)
             if trace.soft:
+                self._stroke(painter, path, None, QColor(colors.dim))
                 continue
-            for level, tone in ((self.warn, colors.warn), (self.crit, colors.crit)):
-                if level is None:
-                    continue
-                painter.save()
-                painter.setClipRect(QRectF(area.left(), area.top() - 2, area.width(), place(0, level).y() - area.top() + 2),
-                                    Qt.ClipOperation.IntersectClip)
-                self._stroke(painter, path, fill, QColor(tone))
-                painter.restore()
+            floor = area.bottom() + 2
+            for tone, high in self._bands(place, area):  # each stretch of the scale is painted once, in its own colour
+                if high < floor:
+                    painter.save()
+                    painter.setClipRect(QRectF(area.left(), high, area.width(), floor - high), Qt.ClipOperation.IntersectClip)
+                    self._stroke(painter, path, fill, QColor(tone))
+                    painter.restore()
+                    floor = high
         painter.restore()
+        if self._axis and not any(t.points for t in self._traces):
+            painter.setFont(theme.font(12))
+            painter.setPen(QColor(colors.dim))
+            painter.drawText(area.adjusted(0, 0, 0, -area.height() / 2), Qt.AlignmentFlag.AlignCenter, self.EMPTY)
         if self._axis and len(self._traces) > 1:
             self._paint_names(painter)
         if self._hover is not None and self._traces:
             self._paint_hover(painter, area, span, place)
+
+    def _bands(self, place, area: QRectF) -> list[tuple[str, float]]:
+        """The colours from the bottom up, each with the height where it ends."""
+        colors, tone, bands = theme.current, theme.current.accent, []
+        for level, following in ((self.warn, colors.warn), (self.crit, colors.crit)):
+            if level is not None:
+                bands.append((tone, round(place(0, level).y())))
+                tone = following
+        return [*bands, (tone, area.top() - 2)]
 
     def _paint_names(self, painter: QPainter) -> None:
         painter.setFont(theme.font(12))
@@ -131,14 +151,14 @@ class Chart(QWidget):
     @staticmethod
     def _paths(points: Points, place, area: QRectF) -> tuple[QPainterPath, QPainterPath]:
         path, fill = QPainterPath(), QPainterPath()
-        if len(points) < 2:
-            return path, fill
-        steps = sorted(b[0] - a[0] for a, b in zip(points, points[1:]))
-        gap = max(12.0, steps[len(steps) // 2] * 4)
+        gap = _gap(points)
         section: list[QPointF] = []
 
         def finish() -> None:
-            if len(section) > 1:
+            if len(section) == 1:  # a lone reading has no line to be part of
+                path.moveTo(section[0] - QPointF(1.5, 0))
+                path.lineTo(section[0] + QPointF(1.5, 0))
+            elif section:
                 path.moveTo(section[0])
                 fill.moveTo(section[0].x(), area.bottom())
                 for point in section:
@@ -166,6 +186,9 @@ class Chart(QWidget):
             left, middle, right = f"{fmt.duration(span)} ago", "", "now"
         else:
             left, middle, right = fmt.clock(self._start), fmt.clock(self._start + span / 2), "now"
+            wide = painter.fontMetrics().horizontalAdvance
+            if wide(middle) / 2 + max(wide(left), wide(right)) + 12 > area.width() / 2:
+                middle = ""
         row = QRectF(area.left(), area.bottom() + 4, area.width(), 15)
         painter.drawText(row, Qt.AlignmentFlag.AlignLeft, left)
         painter.drawText(row, Qt.AlignmentFlag.AlignHCenter, middle)
@@ -173,28 +196,33 @@ class Chart(QWidget):
 
     def _paint_hover(self, painter: QPainter, area: QRectF, span: float, place) -> None:
         wanted = self._start + (min(max(self._hover, area.left()), area.right()) - area.left()) / max(1, area.width()) * span
-        lines, x = [], None
+        near, lines, x = 24 / max(1, area.width()) * span, [], None
+        spots: list[QPointF] = []
         for trace in self._traces:
             if not trace.points:
                 continue
             ts, value = min(trace.points, key=lambda p: abs(p[0] - wanted))
-            spot = place(ts, value)
-            x = spot.x()
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(theme.current.text))
-            painter.drawEllipse(spot, 3, 3)
+            if abs(ts - wanted) > max(near, _gap(trace.points)):
+                continue
+            spots.append(place(ts, value))
+            x = round(spots[-1].x()) + 0.5
             lines.append((f"{trace.name} " if len(self._traces) > 1 else "") + self._show(value))
             stamp = ts
         if x is None:
             return
         painter.setPen(QPen(QColor(theme.current.dim), 1))
         painter.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
+        for spot in spots:
+            painter.fillRect(QRectF(round(spot.x()) - 2, round(spot.y()) - 2, 5, 5), QColor(theme.current.text))
         lines.append(time.strftime("%H:%M:%S" if span <= 90000 else "%d %b %H:%M", time.localtime(stamp)))
         painter.setFont(theme.font(12))
         metrics = QFontMetricsF(painter.font())
-        content = "   ".join(lines)
-        width = metrics.horizontalAdvance(content) + 16
-        box = QRectF(min(max(0.0, x - width / 2), self.width() - width), area.top(), width, 22)
+        content = metrics.elidedText("   ".join(lines), Qt.TextElideMode.ElideRight, self.width() - 17)
+        width = round(metrics.horizontalAdvance(content)) + 16
+        top = round(area.top())
+        if min(s.y() for s in spots) < top + 26 < area.bottom() - 26:  # keep the reading itself in view
+            top = round(area.bottom()) - 25
+        box = QRectF(max(0, min(round(x - width / 2), self.width() - width - 1)) + 0.5, top + 0.5, width, 21)
         painter.setPen(QPen(QColor(theme.current.edge), 1))
         painter.setBrush(QColor(theme.current.bg))
         painter.drawRect(box)

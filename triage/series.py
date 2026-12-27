@@ -7,6 +7,7 @@ from collections import defaultdict, deque
 from .model import Snapshot
 
 KEEP_SECONDS = 3600
+GAP_SECONDS = 30  # a longer silence means the computer slept or readings were paused
 
 
 class Series:
@@ -29,13 +30,22 @@ class Series:
         points = self._data.get(name, ())
         if seconds is None:
             return list(points)
-        return [p for p in points if p[0] >= self.now - seconds]
+        recent = []
+        for point in reversed(points):
+            if point[0] < self.now - seconds:
+                break
+            recent.append(point)
+        return recent[::-1]
 
     def _window(self, name: str, seconds: float) -> list[float] | None:
-        """Values for the window, or None while there isn't enough of it yet."""
-        points = self.points(name, seconds)
+        """Values for the window, or None while there isn't enough of it without a gap."""
+        points, later = self.points(name, seconds), self.now
         if len(points) < 3 or self.now - points[0][0] < seconds * 0.8:
             return None
+        for ts, _ in reversed(points):
+            if later - ts > GAP_SECONDS:
+                return None
+            later = ts
         return [value for _, value in points]
 
     def mean(self, name: str, seconds: float) -> float | None:
@@ -46,11 +56,26 @@ class Series:
         values = self._window(name, seconds)
         return min(values) if values else None
 
+    def highest(self, name: str, seconds: float) -> float | None:
+        values = self._window(name, seconds)
+        return max(values) if values else None
+
     def growth(self, name: str, seconds: float) -> float:
+        """How far a counter rose. A counter that starts over at zero doesn't count as falling."""
         points = self.points(name, seconds)
-        return points[-1][1] - points[0][1] if len(points) > 1 else 0.0
+        return sum(max(0.0, b[1] - a[1]) for a, b in zip(points, points[1:]))
+
+    def _rewind(self, ts: float) -> None:
+        """The clock was set back, so readings from its former future have to go."""
+        for points in (*self._data.values(), *self.processes.values()):
+            while points and points[-1][0] >= ts:
+                points.pop()
+        self.processes = {key: points for key, points in self.processes.items() if points}
+        self._process_ts = 0.0
 
     def push(self, snap: Snapshot) -> None:
+        if snap.ts < self.now:
+            self._rewind(snap.ts)
         ts = self.now = snap.ts
         cpu, memory = snap.cpu, snap.memory
         self.add("cpu", ts, cpu.percent)
@@ -73,12 +98,19 @@ class Series:
         nic = snap.main_nic
         self.add("rx", ts, nic.rx_rate if nic else 0.0)
         self.add("tx", ts, nic.tx_rate if nic else 0.0)
+        self.add("online", ts, 1.0 if snap.gateway else 0.0)
+        wifi = snap.wifi_nic
+        self.add("signal", ts, wifi.signal_dbm if wifi else None)
+        self.add("fan", ts, max((f.rpm for f in snap.fans if f.cooling_cpu), default=None))
+        for name, drive in snap.smart.items():
+            self.add(f"crc:{name}", ts, drive.crc_errors)
         if nic:
             self.add(f"nic:{nic.name}:errors", ts, nic.errors)
             self.add(f"nic:{nic.name}:packets", ts, nic.packets)
         if snap.battery:
             self.add("battery", ts, snap.battery.percent)
             self.add("watts", ts, snap.battery.watts)
+            self.add("drain", ts, 1.0 if snap.battery.on_ac and snap.battery.status == "Discharging" else 0.0)
         self._push_processes(snap)
 
     def _push_processes(self, snap: Snapshot) -> None:

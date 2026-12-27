@@ -11,6 +11,7 @@ from ..config import Config
 from ..history import History
 from ..model import Finding, LogScan, Severity, Snapshot, TestResult
 from ..rules import Context, diagnose
+from ..sample import halt_commands
 from ..series import Series
 
 RECORD_EVERY = 15
@@ -42,9 +43,12 @@ class Loop(QThread):
     def now(self) -> None:
         self._wake.set()
 
-    def stop(self) -> None:
+    def ask_to_stop(self) -> None:
         self._stopping = True
         self._wake.set()
+
+    def stop(self) -> None:
+        self.ask_to_stop()
         self.wait(6000)
 
 
@@ -65,6 +69,8 @@ class Engine(QObject):
         self.findings: list[Finding] = []
         self._seen: dict[str, int] = {}
         self._gone: dict[str, int] = {}
+        self._last_bad: dict[str, float] = {}
+        self._complaint = ""
         self._active: set[str] = set()
         self._recorded = 0.0
         self._health_day = ""
@@ -72,15 +78,25 @@ class Engine(QObject):
         self.scans = Loop(read_logs, 180)
         self.samples.done.connect(self.take)
         self.scans.done.connect(self.take_logs)
-        self.samples.failed.connect(self.error)
-        self.scans.failed.connect(self.error)
+        self.samples.failed.connect(self._complain)
+        self.scans.failed.connect(self._complain)
+
+    def _complain(self, words: str) -> None:
+        """Passes a failure on once, not with every reading."""
+        if words and words != self._complaint:
+            self._complaint = words
+            self.error.emit(words)
 
     def start(self) -> None:
+        halt_commands(False)
         self.history.prune(self.config.history_days)
         self.samples.start()
         self.scans.start()
 
     def stop(self) -> None:
+        for loop in (self.samples, self.scans):
+            loop.ask_to_stop()
+        halt_commands()
         self.samples.stop()
         self.scans.stop()
         self.history.close()
@@ -119,7 +135,8 @@ class Engine(QObject):
         self.snap = snap
         self.series.push(snap)
         self.rethink()
-        if snap.ts - self._recorded >= RECORD_EVERY:
+        self._track()  # only here, so the same reading never counts twice
+        if not 0 <= snap.ts - self._recorded < RECORD_EVERY:  # also after the clock was set back
             self._record(snap)
         self.updated.emit()
 
@@ -139,13 +156,13 @@ class Engine(QObject):
 
     def rethink(self) -> None:
         self.findings = diagnose(Context(self.snap, self.series, self.logs, self.config, self.tests))
-        self._track()
 
     def _track(self) -> None:
         """Opens an event once a problem holds for two looks, closes it after ten clear ones."""
         for finding in self.findings:
             if finding.severity >= Severity.WARN and finding.id not in self.config.ignored:
                 self._gone.pop(finding.id, None)
+                self._last_bad[finding.id] = self.snap.ts
                 self._seen[finding.id] = self._seen.get(finding.id, 0) + 1
                 if finding.id in self._active:
                     self.history.worsen_event(finding)
@@ -160,7 +177,7 @@ class Engine(QObject):
                     if self._gone[finding.id] >= 10:
                         self._active.discard(finding.id)
                         self._gone.pop(finding.id)
-                        self.history.close_event(finding.id, self.snap.ts)
+                        self.history.close_event(finding.id, self._last_bad.pop(finding.id, self.snap.ts))
 
     def _record(self, snap: Snapshot) -> None:
         self._recorded = snap.ts
@@ -172,9 +189,13 @@ class Engine(QObject):
             "cpu": recent("cpu"), "mem": recent("mem"), "temp": recent("temp"), "gpu": recent("gpu0"),
             "disk": recent("disk"), "rx": recent("rx"), "tx": recent("tx"), "battery": recent("battery"),
         })
+        self._complain(self.history.problem)
         day = time.strftime("%Y-%m-%d", time.localtime(snap.ts))
-        if snap.battery and snap.battery.health and day != self._health_day:
-            self._health_day = day
+        if day == self._health_day:
+            return
+        self._health_day = day
+        self.history.prune(self.config.history_days)
+        if snap.battery and snap.battery.health:
             self.history.save_battery_health(snap.ts, snap.battery.health)
 
     def seed_demo(self) -> None:

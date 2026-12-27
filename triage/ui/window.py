@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import shutil
 
-from PySide6.QtCore import QEvent, QFileSystemWatcher, QObject, QProcess, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QFileSystemWatcher, QObject, QProcess, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFrame, QLineEdit, QListWidget, QMainWindow, QMenu, QScrollArea, QStackedWidget, QSystemTrayIcon, QWidget,
@@ -12,7 +12,7 @@ from ..demo import SCENARIOS
 from ..model import Finding, Severity
 from . import theme
 from .engine import Engine
-from .icons import nav_icon, pixmap
+from .icons import NAV_SIZE, nav_icon, plain_icon
 from .interactive import TESTS
 from .pages import PAGES
 from .space import SpaceView
@@ -48,10 +48,11 @@ class KeyboardFocus(QObject):
     """Marks the focused widget only when it was reached with the keyboard."""
 
     REASONS = (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason, Qt.FocusReason.ShortcutFocusReason)
+    PASSING = (Qt.FocusReason.ActiveWindowFocusReason, Qt.FocusReason.PopupFocusReason)
 
     def eventFilter(self, watched, event) -> bool:
         kind = event.type()
-        if kind in (QEvent.Type.FocusIn, QEvent.Type.FocusOut) and isinstance(watched, QWidget):
+        if kind in (QEvent.Type.FocusIn, QEvent.Type.FocusOut) and isinstance(watched, QWidget) and event.reason() not in self.PASSING:
             marked = kind == QEvent.Type.FocusIn and event.reason() in self.REASONS
             if bool(watched.property("keyboard")) != marked:
                 watched.setProperty("keyboard", marked)
@@ -66,15 +67,22 @@ class Palette(QDialog):
 
     def __init__(self, window: "Window", commands: list[tuple[str, object]]) -> None:
         super().__init__(window, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.setObjectName("palette")
         self._commands = commands
         self._field, self._list = QLineEdit(), QListWidget()
         self._field.setPlaceholderText("Go to a page or run a command")
         self._field.textChanged.connect(self._filter)
         self._field.returnPressed.connect(self._run)
+        self._list.setMouseTracking(True)
+        self._list.itemEntered.connect(self._list.setCurrentItem)
+        self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._none = dim("Nothing matches", 13)
+        self._none.setContentsMargins(11, 4, 0, 0)
+        self._none.setAlignment(Qt.AlignmentFlag.AlignTop)
         self._list.itemClicked.connect(lambda _: self._run())
         self._list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setLayout(column(self._field, self._list, margins=(10, 10, 10, 10)))
-        self.setFixedSize(min(460, window.width() - 40), 380)
+        self.setLayout(column(self._field, self._none, self._list, margins=(10, 10, 10, 10)))
+        self.setFixedSize(min(460, window.width() - 40), min(380, window.height() - 90))
         corner = window.mapToGlobal(window.rect().topLeft())
         self.move(corner.x() + (window.width() - self.width()) // 2, corner.y() + 70)
         self._filter("")
@@ -86,6 +94,8 @@ class Palette(QDialog):
         self._list.clear()
         self._list.addItems([c[0] for c in self._shown])
         self._list.setCurrentRow(0)
+        self._none.setVisible(not self._shown)
+        self._list.setVisible(bool(self._shown))
 
     def _run(self) -> None:
         row = self._list.currentRow()
@@ -94,9 +104,9 @@ class Palette(QDialog):
             self._shown[row][1]()
 
     def keyPressEvent(self, event) -> None:
-        if event.key() in (Qt.Key.Key_Down, Qt.Key.Key_Up):
-            step = 1 if event.key() == Qt.Key.Key_Down else -1
-            self._list.setCurrentRow(max(0, min(self._list.count() - 1, self._list.currentRow() + step)))
+        steps = {Qt.Key.Key_Down: 1, Qt.Key.Key_Up: -1, Qt.Key.Key_PageDown: 9, Qt.Key.Key_PageUp: -9}
+        if event.key() in steps:
+            self._list.setCurrentRow(max(0, min(self._list.count() - 1, self._list.currentRow() + steps[event.key()])))
         else:
             super().keyPressEvent(event)
 
@@ -132,7 +142,7 @@ class Window(QMainWindow):
         nav.setObjectName("content")
         self._nav_box.setAlignment(Qt.AlignmentFlag.AlignTop)
         nav.setLayout(self._nav_box)
-        scroll = QScrollArea()
+        self._nav_scroll = scroll = QScrollArea()
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -143,9 +153,9 @@ class Window(QMainWindow):
         self._topbar = QFrame()
         self._topbar.setObjectName("topbar")
         self._menu_button = button("Menu", self._open_menu)
-        self._where = text("", 14, 600)
-        self._topbar.setLayout(line(self._menu_button, self._where, spacing=12))
-        self._topbar.layout().setContentsMargins(12, 8, 12, 8)
+        self._where, self._state = text("", 14, 600), dim("", wrap=False)
+        self._topbar.setLayout(line(self._menu_button, self._where, self._state, spacing=12))
+        self._topbar.layout().setContentsMargins(24, 8, 24, 8)
 
         self._banner = QFrame()
         self._banner.setObjectName("banner")
@@ -154,6 +164,7 @@ class Window(QMainWindow):
         self._banner.setVisible(bool(engine.demo))
         self._toast = dim("", 13)
         self._toast.setObjectName("toast")
+        self._toast.setIndent(0)
         self._toast.setContentsMargins(24, 8, 24, 8)
         self._toast.hide()
         self._toast_timer = QTimer(self, singleShot=True, interval=5000)
@@ -166,6 +177,7 @@ class Window(QMainWindow):
         self.setCentralWidget(root)
 
         self.update_nav()
+        self._update_fields()
         self._shortcuts()
         self._tray: QSystemTrayIcon | None = None
         self.update_tray()
@@ -192,7 +204,7 @@ class Window(QMainWindow):
                 self._nav_box.addWidget(label)
             item = button(page.title, lambda i=page.id: self.open_page(i), "nav")
             item.setIcon(nav_icon(page.id))
-            item.setIconSize(QSize(18, 18))
+            item.setIconSize(NAV_SIZE)
             item.setCheckable(True)
             item.setChecked(page.id == self._current)
             self._nav[page.id] = item
@@ -204,6 +216,8 @@ class Window(QMainWindow):
         self._current = page_id
         for key, item in self._nav.items():
             item.setChecked(key == page_id)
+        if page_id in self._nav:
+            self._nav_scroll.ensureWidgetVisible(self._nav[page_id], 0, 0)
         page = self._pages[page_id]
         self._where.setText(page.title)
         self._stack.setCurrentWidget(page)
@@ -221,8 +235,11 @@ class Window(QMainWindow):
             if page.group != group:
                 menu.addSeparator()
                 group = page.group
-            menu.addAction(page.title, lambda i=page.id: self.open_page(i))
+            action = menu.addAction(plain_icon(page.id), page.title, lambda i=page.id: self.open_page(i))
+            if page.id == self._current:
+                menu.setActiveAction(action)
         menu.exec(self._menu_button.mapToGlobal(self._menu_button.rect().bottomLeft()))
+        menu.deleteLater()
 
     def _shortcuts(self) -> None:
         def on(keys: str, action) -> None:
@@ -243,7 +260,9 @@ class Window(QMainWindow):
             ("Save report as web page", lambda: self._pages["report"].save("html")), ("Copy report", self._pages["report"].copy),
             ("Use AMOLED black", lambda: self._pick_theme("amoled")), ("Use light colours", lambda: self._pick_theme("light")),
             ("Match the desktop's colours", lambda: self._pick_theme("desktop")), ("Quit", self.quit)]
-        Palette(self, commands).exec()
+        palette = Palette(self, commands)
+        palette.exec()
+        palette.deleteLater()
 
     def toggle_pause(self) -> None:
         self.engine.set_paused(not self.engine.paused)
@@ -254,7 +273,9 @@ class Window(QMainWindow):
     def _updated(self) -> None:
         problems = sum(f.severity >= Severity.WARN for f in self.engine.problems)
         state = "Paused. Ctrl+P to resume" if self.engine.paused else "Watching"
-        self._status.setText(state if not problems or self.engine.paused else f"Watching. {problems} to look at")
+        words = state if not problems or self.engine.paused else f"Watching. {problems} to look at"
+        self._status.setText(words)
+        self._state.setText(words)
         self.setWindowTitle(f"Triage ({problems})" if problems else "Triage")
         if self.isVisible() and not self.isMinimized():
             self._pages[self._current].refresh()
@@ -283,8 +304,15 @@ class Window(QMainWindow):
     def apply_theme(self) -> None:
         theme.apply(QApplication.instance(), theme.choose(self.engine.config.theme))
         self.update_nav()
+        self._update_fields()
         for widget in self.findChildren(QWidget):
             widget.update()
+
+    def _update_fields(self) -> None:
+        for field in self.findChildren(QLineEdit):  # Qt's own clear button is dark on every theme
+            action = field.findChild(QAction, "_q_qlineeditclearaction")
+            if action:
+                action.setIcon(plain_icon("clear"))
 
     def _watch_theme(self) -> None:
         self._later = QTimer(self, singleShot=True, interval=400)

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import logging
 import os
 import platform
 import re
@@ -10,10 +12,16 @@ import shlex
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 import psutil
+
+try:
+    import pwd
+except ImportError:  # not on Windows
+    pwd = None
 
 from .model import (
     Battery, Cpu, Disk, Fan, Gpu, Host, Memory, Nic, Pressure, Process, Sensor,
@@ -23,19 +31,43 @@ from .model import (
 CPU_CHIPS = ("coretemp", "k10temp", "zenpower", "cpu_thermal")
 IMAGE_FILESYSTEMS = {"squashfs", "erofs", "iso9660", "udf"}
 SKIP_DISKS = ("loop", "zram", "ram", "dm-", "sr", "md", "fd")
+TICKS = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+STATES = {"R": "running", "S": "sleeping", "D": "disk-sleep", "T": "stopped", "t": "tracing-stop", "Z": "zombie", "I": "idle"}
+
+_running: set[subprocess.Popen] = set()
+_halted = threading.Event()
+
+
+def halt_commands(value: bool = True) -> None:
+    """Stops helper programs and starts no more, so closing never has to wait for one."""
+    _halted.set() if value else _halted.clear()
+    if value:
+        for child in list(_running):
+            child.kill()
 
 
 def run(args: list[str], timeout: float = 5.0) -> str:
-    if not shutil.which(args[0]):
+    if _halted.is_set() or not shutil.which(args[0]):
         return ""
     try:
-        done = subprocess.run(
-            args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-            timeout=timeout, env={**os.environ, "LC_ALL": "C"},
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        child = subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env={**os.environ, "LC_ALL": "C"})
+    except OSError:
         return ""
-    return done.stdout.decode("utf-8", "replace")
+    _running.add(child)
+    output = b""
+    try:
+        output, _ = child.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        try:
+            child.communicate(timeout=1)
+        except subprocess.TimeoutExpired:  # stuck in the kernel, for example on a dead drive
+            pass
+    finally:
+        _running.discard(child)
+    return "" if _halted.is_set() else output.decode("utf-8", "replace")
 
 
 def read(path: str | Path) -> str:
@@ -60,7 +92,7 @@ def sensor_problem(value: float, crit: float | None) -> str:
     """
     if value <= 0:
         return "Reads zero, so it isn't connected"
-    if value >= 115 and not (crit and value <= crit + 15):
+    if value >= 115 and not (crit and crit <= 150 and value <= crit + 15):
         return f"Stuck at {value:.0f} °C, a placeholder value"
     return ""
 
@@ -68,6 +100,83 @@ def sensor_problem(value: float, crit: float | None) -> str:
 def parse_pressure(text: str, kind: str) -> float | None:
     found = re.search(rf"^{kind} .*?avg60=([\d.]+)", text, re.M)
     return float(found.group(1)) if found else None
+
+
+def parse_stat(data: bytes) -> tuple[int, str, str, int, int, int, int]:
+    """(pid, name, state, processor ticks, threads, start in ticks since boot, memory pages) from /proc/PID/stat."""
+    left, right = data.index(b"("), data.rindex(b")")  # names may contain spaces and brackets
+    rest = data[right + 2:].split()
+    return (int(data[:left]), data[left + 1:right].decode("utf-8", "replace"), STATES.get(rest[0].decode(), "?"),
+            int(rest[11]) + int(rest[12]), int(rest[17]), int(rest[19]), max(0, int(rest[21])))
+
+
+def parse_routes(four: str, six: str = "") -> tuple[str, str] | None:
+    """(adapter, router address) of the preferred default route. Mobile and VPN links have no router address."""
+    routes = []
+    for line in four.splitlines()[1:]:
+        cells = line.split()
+        if len(cells) > 7 and cells[1] == cells[7] == "00000000" and int(cells[3], 16) & 0x201 == 1:
+            address = "" if cells[2] == "00000000" else socket.inet_ntoa(bytes.fromhex(cells[2])[::-1])
+            routes.append((0, int(cells[6]), cells[0], address))
+    for line in six.splitlines():
+        cells = line.split()
+        if len(cells) > 9 and cells[0] == "0" * 32 and cells[1] == "00" and int(cells[8], 16) & 0x201 == 1 and cells[9] != "lo":
+            address = "" if cells[4] == "0" * 32 else str(ipaddress.IPv6Address(int(cells[4], 16)))
+            routes.append((1, int(cells[5], 16), cells[9], address))
+    if not routes:
+        return None
+    _, _, adapter, address = min(routes)
+    return adapter, address or "None, direct link"
+
+
+def parse_wireless(text: str) -> dict[str, float]:
+    found = re.findall(r"^\s*(\S+):\s+\S+\s+\S+\s+(-?\d+)", text, re.M)
+    return {name: float(level) for name, level in found if -120 < int(level) < 0}
+
+
+def read_pack(supply: Path, on_ac: bool) -> Battery | None:
+    if read(supply / "type") != "Battery" or read(supply / "scope") == "Device" or read(supply / "present") == "0":
+        return None
+    kind = "energy" if (supply / "energy_full").exists() else "charge"
+    now, full, design = (read_number(supply / f"{kind}_{name}") for name in ("now", "full", "full_design"))
+    percent = read_number(supply / "capacity")
+    if percent is None:
+        if now is None or not full:
+            return None
+        percent = 100 * now / full
+    volts = (read_number(supply / "voltage_now") or 0) / 1e6
+    power, current = read_number(supply / "power_now"), read_number(supply / "current_now")
+    watts = abs(power) / 1e6 if power is not None else abs(current) / 1e6 * volts if current is not None and volts else None
+    status = read(supply / "status") or "Unknown"
+    left = None
+    if watts and now is not None and full and status in ("Discharging", "Charging"):
+        wanted = now if status == "Discharging" else max(0.0, full - now)
+        left = wanted / 1e6 * (1 if kind == "energy" else volts) / watts * 3600 or None
+    scale = 1e6 if kind == "energy" else 1e3
+    cycles = read_number(supply / "cycle_count")
+    return Battery(
+        percent=min(100.0, percent), status=status, on_ac=on_ac,
+        full=full / scale if full else None, design=design / scale if design else None,
+        unit="Wh" if kind == "energy" else "mAh", cycles=int(cycles) if cycles and cycles > 0 else None,
+        watts=watts, voltage=volts or None, seconds_left=left,
+        model=" ".join(filter(None, (read(supply / "manufacturer"), read(supply / "model_name")))),
+    )
+
+
+def merge_packs(packs: list[Battery]) -> Battery:
+    """One battery as the user sees it: charge and power of all of them together."""
+    comparable = len({p.unit for p in packs}) == 1 and all(p.full for p in packs)
+    full = sum(p.full for p in packs) if comparable else None
+    percent = sum(p.percent * p.full for p in packs) / full if full else sum(p.percent for p in packs) / len(packs)
+    status = next((s for s in ("Discharging", "Charging") if any(p.status == s for p in packs)), packs[0].status)
+    watts = sum(p.watts or 0 for p in packs) if any(p.watts is not None for p in packs) else None
+    left = None
+    if watts and full and packs[0].unit == "Wh" and status in ("Discharging", "Charging"):
+        left = full * (percent if status == "Discharging" else 100 - percent) / 100 / watts * 3600 or None
+    return Battery(
+        percent, status, packs[0].on_ac, full, sum(p.design for p in packs) if comparable and all(p.design for p in packs) else None,
+        packs[0].unit, max((p.cycles for p in packs if p.cycles), default=None), watts, None, left,
+        " and ".join(dict.fromkeys(p.model for p in packs if p.model)), packs)
 
 
 def parse_ata_smart(disk: str, props: dict, rows: list) -> Smart:
@@ -83,7 +192,7 @@ def parse_ata_smart(disk: str, props: dict, rows: list) -> Smart:
         198: "Sectors that could not be read at all",
         199: "Garbled transfers, usually a loose or bad cable",
     }
-    for attr_id, name, _flags, value, _worst, threshold, pretty, unit, *_ in rows:
+    for attr_id, name, flags, value, _worst, threshold, pretty, unit, *_ in rows:
         if attr_id in fields:
             setattr(smart, fields[attr_id], int(pretty))
         if name in ("endurance-remaining", "ssd-life-left") and 0 <= pretty <= 100:
@@ -98,7 +207,7 @@ def parse_ata_smart(disk: str, props: dict, rows: list) -> Smart:
             shown = f"{pretty:,}"
         if name.startswith("attribute-"):
             continue
-        if threshold and 0 < value <= threshold:
+        if threshold and 0 < value <= threshold and flags & 1:  # without that flag it only means old age
             smart.warnings.append(name.replace("-", " "))
         smart.attributes.append(SmartAttribute(name.replace("-", " ").capitalize(), shown, notes.get(attr_id, "")))
     return smart
@@ -107,7 +216,7 @@ def parse_ata_smart(disk: str, props: dict, rows: list) -> Smart:
 def parse_nvme_smart(disk: str, props: dict, extra: dict) -> Smart:
     smart = Smart(disk=disk)
     smart.warnings = [str(w).replace("_", " ") for w in props.get("SmartCriticalWarning") or []]
-    smart.failing = bool(smart.warnings)
+    smart.failing = any(w != "temperature" for w in smart.warnings)
     smart.power_on_hours = props.get("SmartPowerOnHours") or None
     if props.get("SmartTemperature"):
         smart.temperature = props["SmartTemperature"] - 273.15
@@ -132,7 +241,7 @@ def read_smart() -> dict[str, Smart]:
     raw = run([*bus, "/org/freedesktop/UDisks2", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"], 8)
     try:
         objects = json.loads(raw)["data"][0]
-    except (ValueError, KeyError, IndexError):
+    except (ValueError, KeyError, IndexError, TypeError):
         return {}
 
     def props(path: str, interface: str) -> dict:
@@ -151,12 +260,12 @@ def read_smart() -> dict[str, Smart]:
     for drive, disk in disks.items():
         ata, nvme = props(drive, "Drive.Ata"), props(drive, "NVMe.Controller")
         interface = "Drive.Ata" if ata.get("SmartSupported") else "NVMe.Controller" if nvme else ""
-        if not interface:
+        if not interface or not (ata or nvme).get("SmartUpdated"):  # never read means healthy or not is unknown
             continue
         reply = run([*bus, drive, f"org.freedesktop.UDisks2.{interface}", "SmartGetAttributes", "a{sv}", "0"], 8)
         try:
             data = json.loads(reply)["data"][0]
-        except (ValueError, KeyError, IndexError):
+        except (ValueError, KeyError, IndexError, TypeError):
             data = []
         if ata.get("SmartSupported"):
             result[disk] = parse_ata_smart(disk, ata, data or [])
@@ -175,8 +284,13 @@ class Sampler:
         self._cores = psutil.cpu_count(logical=False) or 0
         self._threads = psutil.cpu_count() or 1
         self._gpu_names = self._read_gpu_names()
+        self._nvidia_tool = bool(shutil.which("nvidia-smi"))
         self._users: dict[int, str] = {}
-        psutil.cpu_percent(percpu=True)
+        self._known: dict[tuple[int, int, str], tuple[str, str]] = {}
+        self._boot = 0.0
+        self._disk_names: list[str] = []
+        self._complained: set[str] = set()
+        self._cpu_load()
 
     def _every(self, key: str, seconds: float, make):
         now = time.monotonic()
@@ -197,25 +311,40 @@ class Sampler:
         self._previous[key] = (now, value)
         return (now - old[0], old[1]) if old else (0.0, None)
 
+    def _try(self, make, fallback):
+        """One reading that fails must not take all the others with it."""
+        try:
+            return make()
+        except Exception as error:
+            if make.__name__ not in self._complained:
+                self._complained.add(make.__name__)
+                logging.getLogger("triage").warning("%s: %s: %s", make.__name__, type(error).__name__, error)
+            return fallback
+
     def sample(self) -> Snapshot:
-        sensors, fans = self._sensors()
+        sensors, fans = self._try(self._sensors, ([], []))
+        disks = self._try(self._disks, [])
+        if self._disk_names != [d.name for d in disks]:  # something was plugged in or pulled out
+            self._disk_names = [d.name for d in disks]
+            self.forget("smart", "volumes")
+        smart = self._cache.get("smart")
         return Snapshot(
             ts=time.time(),
             host=self._every("host", 600, self._host),
             cpu=self._cpu(sensors),
             memory=self._memory(),
-            pressure=self._pressure(),
+            pressure=self._try(self._pressure, None),
             sensors=sensors,
             fans=fans,
-            volumes=self._every("volumes", 10, self._volumes),
-            disks=self._disks(),
-            smart=self._every("smart", 900, read_smart),
-            fs_errors=self._every("fs_errors", 60, self._fs_errors),
-            gpus=self._gpus(),
-            battery=self._every("battery", 5, self._battery),
-            nics=self._nics(),
-            gateway=self._gateway(),
-            processes=self._every("processes", 3.5, self._processes),
+            volumes=self._every("volumes", 10, lambda: self._try(self._volumes, [])),
+            disks=disks,
+            smart=self._every("smart", 900 if smart and smart[1] else 60, lambda: self._try(read_smart, {})),
+            fs_errors=self._every("fs_errors", 60, lambda: self._try(self._fs_errors, {})),
+            gpus=self._try(self._gpus, []),
+            battery=self._every("battery", 5, lambda: self._try(self._battery, None)),
+            nics=self._try(self._nics, []),
+            gateway=self._try(self._gateway, None),
+            processes=self._every("processes", 3.5, lambda: self._try(self._processes, [])),
         )
 
     # Host
@@ -227,6 +356,7 @@ class Sampler:
         vendor, product = read(dmi / "sys_vendor"), read(dmi / "product_name")
         machine = product if product.lower().startswith(vendor.lower()) else f"{vendor} {product}"
         modules = Path("/usr/lib/modules")
+        running = modules / uname.release
         return Host(
             hostname=uname.node,
             os=release.get("PRETTY_NAME") or f"{uname.system} {uname.release}",
@@ -235,7 +365,9 @@ class Sampler:
             bios=" ".join(filter(None, (read(dmi / "bios_version"), read(dmi / "bios_date")))),
             arch=uname.machine,
             boot_time=psutil.boot_time(),
-            kernel_modules_present=not modules.is_dir() or (modules / uname.release).is_dir(),
+            # Add-on drivers can leave an empty folder behind, so look for the kernel's own files.
+            kernel_modules_present=not modules.is_dir() or any((running / name).exists() for name in ("kernel", "modules.order", "modules.dep")),
+            restart_requested=Path("/run/reboot-required").exists(),
         )
 
     # Processor
@@ -247,19 +379,32 @@ class Sampler:
         return re.sub(r"\((?:R|TM|r|tm)\)| CPU| Processor", "", name).split(" @ ")[0].strip()
 
     def _cpu(self, sensors: list[Sensor]) -> Cpu:
-        per_core = psutil.cpu_percent(percpu=True)
-        freq = psutil.cpu_freq() if hasattr(psutil, "cpu_freq") else None
+        per_core = self._cpu_load()
+        freq = self._try(psutil.cpu_freq, None) if hasattr(psutil, "cpu_freq") else None
         chip = [s for s in sensors if s.trusted and s.chip in CPU_CHIPS]
-        whole = [s for s in chip if s.label.startswith(("Package", "Tctl", "Tdie"))]
+        # Some Ryzens add up to 27 °C to Tctl on purpose. Where that happens, Tdie is the real one.
+        whole = [s for s in chip if s.label.startswith("Tdie")] or [s for s in chip if s.label.startswith(("Package", "Tctl"))]
         hottest = max(whole or chip, key=lambda s: s.value, default=None)
         return Cpu(
             model=self._cpu_model, cores=self._cores, threads=self._threads,
             percent=sum(per_core) / len(per_core) if per_core else 0.0, per_core=per_core,
             freq=freq.current if freq else None, freq_max=(freq.max or None) if freq else None,
             load=os.getloadavg() if hasattr(os, "getloadavg") else None,
-            temp=hottest.value if hottest else None, temp_crit=hottest.crit if hottest else None,
+            temp=hottest.value if hottest else None,
+            temp_crit=hottest.crit if hottest and hottest.crit and 60 <= hottest.crit <= 125 else None,
             throttle_events=self._throttle_events(),
         )
+
+    def _cpu_load(self) -> list[float]:
+        # psutil.cpu_percent keeps its last values per thread, so its first answer in the sampling thread is always 0.
+        times = psutil.cpu_times(percpu=True)
+        _, before = self._delta("cpu", times)
+        shares = []
+        for new, old in zip(times, before or times):
+            idle = new.idle - old.idle + getattr(new, "iowait", 0) - getattr(old, "iowait", 0)
+            total = sum(new) - sum(old) - sum(getattr(new, g, 0) - getattr(old, g, 0) for g in ("guest", "guest_nice"))
+            shares.append(min(100.0, max(0.0, 100 * (1 - idle / total))) if total > 0 else 0.0)
+        return shares
 
     @staticmethod
     def _throttle_events() -> int | None:
@@ -278,7 +423,8 @@ class Sampler:
             for index, entry in enumerate(entries, 1):
                 sensors.append(Sensor(
                     chip, entry.label or (f"Sensor {index}" if len(entries) > 1 else ""), entry.current,
-                    entry.high, entry.critical, sensor_problem(entry.current, entry.critical),
+                    *(limit if limit and 0 < limit <= 200 else None for limit in (entry.high, entry.critical)),
+                    sensor_problem(entry.current, entry.critical),
                 ))
         fans = [
             Fan(entry.label or chip, int(entry.current))
@@ -329,11 +475,14 @@ class Sampler:
 
     def _volumes(self) -> list[Volume]:
         volumes: dict[str, Volume] = {}
+        fstab = [line.split() for line in read("/etc/fstab").splitlines() if not line.lstrip().startswith("#")]
+        intended = {cells[1] for cells in fstab if len(cells) > 3 and "ro" in cells[3].split(",")}
         for part in psutil.disk_partitions(all=False):
             if not os.path.isdir(part.mountpoint):
                 continue
             if part.device in volumes:
                 volumes[part.device].mounts.append(part.mountpoint)
+                volumes[part.device].readonly &= "ro" in part.opts.split(",")  # damage locks every mount, a choice only some
                 continue
             try:
                 stat = os.statvfs(part.mountpoint) if hasattr(os, "statvfs") else None
@@ -348,7 +497,7 @@ class Sampler:
                 name="System" if part.mountpoint == "/" else os.path.basename(part.mountpoint) or part.mountpoint,
                 device=part.device, fstype=part.fstype, mounts=[part.mountpoint],
                 total=usage.total, used=usage.used, free=usage.free,
-                readonly="ro" in part.opts.split(","),
+                readonly="ro" in part.opts.split(",") and part.mountpoint not in intended,
                 inodes_percent=100 * (1 - stat.f_ffree / stat.f_files) if stat and stat.f_files else None,
                 disk=self._parent_disk(part.device),
             )
@@ -372,7 +521,7 @@ class Sampler:
                 disk.read_rate = max(0, now.read_bytes - old.read_bytes) / seconds
                 disk.write_rate = max(0, now.write_bytes - old.write_bytes) / seconds
                 disk.busy = min(100.0, max(0.0, (now.busy_time - old.busy_time) / (seconds * 10)))
-                disk.latency_ms = waited / ops if ops > 0 else None
+                disk.latency_ms = max(0, waited) / ops if ops > 0 else None
             if disk.size:
                 disks.append(disk)
         return disks
@@ -406,15 +555,19 @@ class Sampler:
 
     def _gpus(self) -> list[Gpu]:
         gpus = []
-        nvidia = self._every("nvidia", 4, self._nvidia) if shutil.which("nvidia-smi") else {}
+        states = [read(p) for p in Path("/sys/bus/pci/drivers/nvidia").glob("*:*/power/runtime_status")]
+        asleep = bool(states) and all(state == "suspended" for state in states)  # asking would wake it and drain the battery
+        nvidia = dict(self._every("nvidia", 4, self._nvidia)) if self._nvidia_tool and not asleep else {}
         for card in sorted(Path("/sys/class/drm").glob("card[0-9]*")):
             if "-" in card.name or not (card / "device").exists():
                 continue
             device = (card / "device").resolve()
             driver = (device / "driver").resolve().name if (device / "driver").exists() else ""
-            gpu = nvidia.pop(device.name, None) or Gpu(self._gpu_names.get(device.name, "Graphics"))
-            gpu.driver = gpu.driver or driver
-            if gpu.busy is None:
+            gpu = nvidia.pop(device.name, None)
+            if gpu is None:
+                gpu = Gpu(self._gpu_names.get(device.name, "Graphics"), driver)
+                if driver == "nvidia" and asleep:
+                    gpu.note = "Asleep to save power."
                 self._fill_gpu(gpu, card, device)
             gpus.append(gpu)
         return gpus + list(nvidia.values())
@@ -459,30 +612,14 @@ class Sampler:
 
     @staticmethod
     def _battery() -> Battery | None:
-        supplies = list(Path("/sys/class/power_supply").glob("*"))
-        mains = [read_number(s / "online") for s in supplies if read(s / "type") in ("Mains", "USB")]
-        for supply in supplies:
-            if read(supply / "type") != "Battery" or read(supply / "scope") == "Device":
-                continue
-            kind = "energy" if (supply / "energy_full").exists() else "charge"
-            now, full, design = (read_number(supply / f"{kind}_{name}") for name in ("now", "full", "full_design"))
-            volts = (read_number(supply / "voltage_now") or 0) / 1e6
-            power, current = read_number(supply / "power_now"), read_number(supply / "current_now")
-            watts = abs(power) / 1e6 if power is not None else abs(current) / 1e6 * volts if current is not None else None
-            status = read(supply / "status") or "Unknown"
-            left = None
-            if watts and now and full and status in ("Discharging", "Charging"):
-                wanted = now if status == "Discharging" else full - now
-                left = wanted / 1e6 * (1 if kind == "energy" else volts) / watts * 3600
-            scale = 1e6 if kind == "energy" else 1e3
-            cycles = read_number(supply / "cycle_count")
-            return Battery(
-                percent=read_number(supply / "capacity") or 0.0, status=status, on_ac=any(mains),
-                full=full / scale if full else None, design=design / scale if design else None,
-                unit="Wh" if kind == "energy" else "mAh", cycles=int(cycles) if cycles else None,
-                watts=watts, voltage=volts or None, seconds_left=left,
-                model=" ".join(filter(None, (read(supply / "manufacturer"), read(supply / "model_name")))),
-            )
+        root = Path("/sys/class/power_supply")
+        supplies = sorted(root.glob("*"))
+        on_ac = any(read_number(s / "online") for s in supplies if read(s / "type") in ("Mains", "USB"))
+        packs = [pack for supply in supplies if (pack := read_pack(supply, on_ac))]
+        if packs:
+            return packs[0] if len(packs) == 1 else merge_packs(packs)
+        if root.is_dir():  # psutil would offer the battery of a wireless mouse here
+            return None
         basic = getattr(psutil, "sensors_battery", lambda: None)()
         if basic is None:
             return None
@@ -492,22 +629,17 @@ class Sampler:
 
     @staticmethod
     def _gateway() -> tuple[str, str] | None:
-        routes = []
-        for line in read("/proc/net/route").splitlines()[1:]:
-            cells = line.split()
-            if len(cells) > 6 and cells[1] == "00000000" and cells[2] != "00000000":
-                routes.append((int(cells[6]), cells[0], socket.inet_ntoa(bytes.fromhex(cells[2])[::-1])))
-        return min(routes)[1:] if routes else None
+        return parse_routes(read("/proc/net/route"), read("/proc/net/ipv6_route"))
 
     def _nics(self) -> list[Nic]:
         stats, addresses = psutil.net_if_stats(), psutil.net_if_addrs()
-        signal = dict(re.findall(r"^\s*(\S+):\s+\S+\s+\S+\s+(-?\d+)", read("/proc/net/wireless"), re.M))
+        signal = parse_wireless(read("/proc/net/wireless"))
         nics = []
         for name, io in psutil.net_io_counters(pernic=True).items():
             if name == "lo" or name not in stats:
                 continue
             node = Path("/sys/class/net") / name
-            kind = "wifi" if (node / "wireless").exists() else "wired" if (node / "device").exists() else "virtual"
+            kind = "wifi" if (node / "wireless").exists() or (node / "phy80211").exists() else "wired" if (node / "device").exists() else "virtual"
             seconds, old = self._delta("nic:" + name, io)
             address = next((a.address for a in addresses.get(name, []) if a.family == socket.AF_INET), "")
             nics.append(Nic(
@@ -515,7 +647,7 @@ class Sampler:
                 max(0, io.bytes_recv - old.bytes_recv) / seconds if old else 0.0,
                 max(0, io.bytes_sent - old.bytes_sent) / seconds if old else 0.0,
                 io.bytes_recv, io.bytes_sent, io.errin + io.errout, io.packets_recv + io.packets_sent,
-                float(signal[name]) if name in signal else None,
+                signal.get(name),
             ))
         return sorted(nics, key=lambda n: (n.kind == "virtual", not n.up, n.name))
 
@@ -525,18 +657,55 @@ class Sampler:
         now, times, result = time.monotonic(), {}, []
         then, before = self._previous.get("processes", (now, {}))
         seconds = now - then
+        for pid, started, name, user, spent, rss, threads, status in (self._read_proc() if os.path.exists("/proc/self/stat") else self._ask_psutil()):
+            key = (pid, started)
+            times[key] = spent
+            share = 100 * max(0.0, spent - before.get(key, spent)) / seconds if seconds > 0.2 else 0.0
+            result.append(Process(pid, name, user, share / self._threads, share, rss, threads, status, started))
+        self._previous["processes"] = (now, times)
+        return result
+
+    def _read_proc(self):
+        """Reads /proc directly, which costs a fraction of what psutil needs for hundreds of processes."""
+        boot = psutil.boot_time()
+        if abs(boot - self._boot) > 1:  # it wavers by a second, which must not turn every process into a new one
+            self._boot = boot
+        known, self._known = self._known, {}
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/stat", "rb") as file:
+                    pid, short, status, spent, threads, ticks, pages = parse_stat(file.read())
+            except (OSError, ValueError, IndexError):
+                continue
+            key = (pid, ticks, short)
+            if key not in known:
+                known[key] = self._describe(entry, short)
+            name, user = self._known[key] = known[key]
+            yield pid, self._boot + ticks / TICKS, name, user, spent / TICKS, pages * PAGE, threads, status
+
+    def _describe(self, pid: str, short: str) -> tuple[str, str]:
+        name = short
+        if len(short) >= 15:  # the kernel cuts names off here
+            longer = os.path.basename(read(f"/proc/{pid}/cmdline").split("\0")[0])
+            name = longer if longer.startswith(short) else short
+        found = re.search(r"^Uid:\s+(\d+)", read(f"/proc/{pid}/status"), re.M)
+        if not found:
+            return name, "?"
+        uid = int(found.group(1))
+        if uid not in self._users:
+            try:
+                self._users[uid] = pwd.getpwuid(uid).pw_name
+            except KeyError:
+                self._users[uid] = str(uid)
+        return name, self._users[uid]
+
+    @staticmethod
+    def _ask_psutil():
         fields = ["pid", "name", "username", "cpu_times", "memory_info", "status", "num_threads", "create_time"]
         for process in psutil.process_iter(fields):
             info = process.info
-            if not info["cpu_times"] or not info["memory_info"]:
-                continue
-            key = (info["pid"], info["create_time"])
-            spent = info["cpu_times"].user + info["cpu_times"].system
-            times[key] = spent
-            share = 100 * max(0.0, spent - before.get(key, spent)) / seconds if seconds > 0.2 else 0.0
-            result.append(Process(
-                info["pid"], info["name"] or "?", info["username"] or "?", share / self._threads, share,
-                info["memory_info"].rss, info["num_threads"] or 0, info["status"] or "?", info["create_time"] or 0.0,
-            ))
-        self._previous["processes"] = (now, times)
-        return result
+            if info["cpu_times"] and info["memory_info"]:
+                yield (info["pid"], info["create_time"] or 0.0, info["name"] or "?", info["username"] or "?",
+                       info["cpu_times"].user + info["cpu_times"].system, info["memory_info"].rss, info["num_threads"] or 0, info["status"] or "?")

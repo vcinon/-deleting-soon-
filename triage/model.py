@@ -43,6 +43,11 @@ class Fan:
     label: str
     rpm: int
 
+    @property
+    def cooling_cpu(self) -> bool:
+        """Graphics cards stop their own fans when idle, which says nothing about the processor's."""
+        return self.label not in ("amdgpu", "radeon", "nouveau", "nvidia", "i915", "xe")
+
 
 @dataclass(slots=True)
 class Cpu:
@@ -172,6 +177,7 @@ class Battery:
     voltage: float | None = None
     seconds_left: float | None = None
     model: str = ""
+    packs: list["Battery"] = field(default_factory=list)  # each one, on machines with several
 
     @property
     def health(self) -> float | None:
@@ -219,6 +225,7 @@ class Host:
     arch: str = ""
     boot_time: float = 0.0
     kernel_modules_present: bool = True
+    restart_requested: bool = False
 
 
 @dataclass(slots=True)
@@ -247,6 +254,14 @@ class Snapshot:
                 if nic.name == self.gateway[0]:
                     return nic
         return next((n for n in self.nics if n.up and n.kind != "virtual"), None)
+
+    @property
+    def wifi_nic(self) -> Nic | None:
+        """The Wi-Fi adapter carrying the traffic, also when a VPN sits on top of it."""
+        nic = self.main_nic
+        if nic is not None and nic.kind == "virtual":
+            nic = next((n for n in self.nics if n.up and n.kind == "wifi" and n.address), None)
+        return nic if nic is not None and nic.kind == "wifi" else None
 
     @property
     def root_volume(self) -> Volume | None:
@@ -294,6 +309,9 @@ class LogScan:
     crashes: list[Crash] = field(default_factory=list)
     failed_units: list[FailedUnit] = field(default_factory=list)
     kernel_hits: dict[str, list[str]] = field(default_factory=dict)
+    kernel_last: dict[str, float] = field(default_factory=dict)
+    crashes_known: bool = True
+    services_known: bool = True
     last_shutdown_clean: bool | None = None
     clock_synced: bool | None = None
     container_messages: int = 0

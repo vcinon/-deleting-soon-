@@ -5,10 +5,10 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPoint, QPointF, QRect, QRectF, QSize, QSortFilterProxyModel, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QColor, QFontMetrics, QGuiApplication, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractButton, QAbstractItemView, QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-    QLayout, QPushButton, QSizePolicy, QTableView, QVBoxLayout, QWidget,
+    QLayout, QPushButton, QSizePolicy, QStyledItemDelegate, QTableView, QVBoxLayout, QWidget,
 )
 
 from ..model import Finding, Severity, Step
@@ -36,11 +36,15 @@ def dim(content: str = "", size: int = 12, wrap: bool = True) -> QLabel:
     return text(content, size, tone="dim", wrap=wrap)
 
 
+def _restyle(widget: QWidget, name: str, value) -> None:
+    if widget.property(name) != value:
+        widget.setProperty(name, value)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+
+
 def set_tone(label: QLabel, tone: str) -> None:
-    if label.property("tone") != tone:
-        label.setProperty("tone", tone)
-        label.style().unpolish(label)
-        label.style().polish(label)
+    _restyle(label, "tone", tone)
 
 
 def button(title: str, action=None, kind: str = "") -> QPushButton:
@@ -223,29 +227,26 @@ class Mark(QWidget):
         color = QColor(colors.of(self.severity))
         painter.translate(size / 2, size / 2)
         painter.scale(size / 18, size / 18)
-        solid = QPen(QColor(colors.bg), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        outline = QPen(color, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
         if self.severity in (Severity.WARN, Severity.CRIT):
-            painter.setPen(QPen(color, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(color)
             if self.severity == Severity.WARN:
-                painter.drawPolygon(QPolygonF([QPointF(0, -7), QPointF(7.4, 6.2), QPointF(-7.4, 6.2)]))
-                top, bottom, dot = -2.6, 1.3, 4.3
+                painter.drawPolygon(QPolygonF([QPointF(0, -8), QPointF(8.8, 7), QPointF(-8.8, 7)]))
+                top, bottom, dot = -3, 2, 3.5
             else:
                 painter.drawPolygon(QPolygonF([
-                    QPointF(7.4 * math.cos(math.radians(a)), 7.4 * math.sin(math.radians(a))) for a in range(22, 382, 45)]))
-                top, bottom, dot = -4, 0.8, 4
-            painter.setPen(solid)
-            painter.drawLine(QPointF(0, top), QPointF(0, bottom))
-            painter.drawPoint(QPointF(0, dot))
+                    QPointF(8.6 * math.cos(math.radians(a)), 8.6 * math.sin(math.radians(a))) for a in (22.5 + 45 * i for i in range(8))]))
+                top, bottom, dot = -5, 1.5, 3
+            painter.fillRect(QRectF(-1, top, 2, bottom - top), QColor(colors.bg))
+            painter.fillRect(QRectF(-1, dot, 2, 2), QColor(colors.bg))
             return
-        painter.setPen(outline)
+        painter.setPen(QPen(color, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap, Qt.PenJoinStyle.MiterJoin))
         if self.severity == Severity.OK:
             painter.drawPolyline(QPolygonF([QPointF(-5, 0.4), QPointF(-1.6, 3.8), QPointF(5.4, -3.8)]))
         elif self.severity == Severity.INFO:
             painter.drawEllipse(QPointF(0, 0), 7, 7)
-            painter.drawPoint(QPointF(0, -3.2))
-            painter.drawLine(QPointF(0, -0.2), QPointF(0, 3.6))
+            painter.fillRect(QRectF(-0.9, -4, 1.8, 1.8), color)
+            painter.fillRect(QRectF(-0.9, -1, 1.8, 5), color)
         else:
             painter.drawLine(QPointF(-3.6, 0), QPointF(3.6, 0))
 
@@ -279,6 +280,7 @@ class Expander(QWidget):
         self.inner.setLayout(self.content)
         self.inner.hide()
         self.setLayout(column(self.head, self.inner, spacing=0))
+        self.head.setAccessibleDescription("Closed")
 
     def build_head(self, *items) -> None:
         layout = line(*items, self._chevron, spacing=10)
@@ -294,11 +296,14 @@ class Expander(QWidget):
             self._chevron.open = value
             self._chevron.update()
             self.inner.setVisible(value)
+            self.head.setAccessibleDescription("Open" if value else "Closed")
             self.toggled.emit(value)
 
 
 class Facts(QWidget):
-    """Pairs of names and values, updated in place."""
+    """Pairs of names and values, updated in place. Names take what they need, within limits, so values stay close to them."""
+
+    NARROWEST, WIDEST = 150, 200
 
     def __init__(self, rows=(), label_width: int = 0) -> None:
         super().__init__()
@@ -306,8 +311,8 @@ class Facts(QWidget):
         self._grid.setContentsMargins(0, 0, 0, 0)
         self._grid.setHorizontalSpacing(18)
         self._grid.setVerticalSpacing(6)
-        self._grid.setColumnStretch(0, 2)
-        self._grid.setColumnStretch(1, 3)
+        self._grid.setColumnStretch(1, 1)
+        self._least = label_width or self.NARROWEST
         self._values: dict[str, QLabel] = {}
         self._keys: list[str] = []
         self.set(rows)
@@ -318,8 +323,11 @@ class Facts(QWidget):
         if keys != self._keys:
             clear(self._grid)
             self._values, self._keys = {}, keys
+            metrics = QFontMetrics(theme.font(13))
+            width = max(self._least, min(self.WIDEST, max((metrics.horizontalAdvance(k) + 2 for k in keys), default=0)))
             for index, (key, _) in enumerate(rows):
                 name, value = dim(key, 13), text("")
+                name.setFixedWidth(width)
                 value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
                 self._grid.addWidget(name, index, 0, Qt.AlignmentFlag.AlignTop)
                 self._grid.addWidget(value, index, 1, Qt.AlignmentFlag.AlignTop)
@@ -394,16 +402,19 @@ class Flow(QLayout):
         self._arrange(rect, True)
 
     def sizeHint(self) -> QSize:
-        width = sum(i.sizeHint().width() for i in self._items) + self.spacing() * max(0, len(self._items) - 1)
+        widths = [i.sizeHint().width() for i in self._items if not i.isEmpty()]
+        width = sum(widths) + self.spacing() * max(0, len(widths) - 1)
         return QSize(width, self.minimumSize().height())
 
     def minimumSize(self) -> QSize:
-        hints = [i.sizeHint() for i in self._items]
+        hints = [i.sizeHint() for i in self._items if not i.isEmpty()]
         return QSize(max((h.width() for h in hints), default=0), max((h.height() for h in hints), default=0))
 
     def _arrange(self, rect: QRect, apply: bool) -> int:
         x, y, tallest = rect.x(), rect.y(), 0
         for item in self._items:
+            if item.isEmpty():
+                continue
             hint = item.sizeHint()
             if x > rect.x() and x + hint.width() > rect.right() + 1:
                 x, y, tallest = rect.x(), y + tallest + self.spacing(), 0
@@ -456,18 +467,17 @@ class Switch(QAbstractButton):
         self.setFixedSize(40, 24)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
 
     def paintEvent(self, _event) -> None:
         painter, colors = QPainter(self), theme.current
-        on = self.isChecked()
-        painter.setPen(QColor(colors.accent if on or self.property("keyboard") else colors.edge))
-        painter.setBrush(QColor(colors.accent if on else colors.bg))
-        painter.drawRect(2, 3, 35, 17)
-        painter.fillRect(23 if on else 5, 6, 12, 12, QColor(colors.on_accent if on else colors.dim))
-        if self.property("keyboard"):
-            painter.setPen(QColor(colors.text))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRect(0, 1, 39, 21)
+        on, focused = self.isChecked(), bool(self.property("keyboard"))
+        fill = colors.accent if on else colors.hover if self.underMouse() else colors.bg
+        frame = (colors.dim if on else colors.accent) if focused else colors.accent if on else colors.dim if self.underMouse() else colors.edge
+        painter.fillRect(0, 2, 40, 20, QColor(frame))
+        edge = 2 if focused else 1
+        painter.fillRect(edge, 2 + edge, 40 - 2 * edge, 20 - 2 * edge, QColor(fill))
+        painter.fillRect(24 if on else 4, 6, 12, 12, QColor(colors.on_accent if on else colors.dim))
 
 
 class Stepper(QWidget):
@@ -479,21 +489,26 @@ class Stepper(QWidget):
         self._label = text("", wrap=False, digits=True)
         self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._label.setFixedWidth(62)
-        less, more = button("−", lambda: self._move(-1)), button("+", lambda: self._move(1))
+        less, more = self._ends = button("−", lambda: self._move(-1)), button("+", lambda: self._move(1))
         less.setAccessibleName(f"Lower {name}")
         more.setAccessibleName(f"Raise {name}")
         for item in (less, more):
             item.setFixedWidth(38)
+            item.setAutoRepeat(True)
         self.setLayout(line(less, self._label, more, spacing=4))
         self._show()
 
     def _show(self) -> None:
         self._label.setText(f"{self.value}{self._unit}")
+        for item, limit in zip(self._ends, (self._low, self._high)):  # only looks disabled, as really disabling it would move the focus
+            _restyle(item, "limit", self.value == limit)
 
     def _move(self, direction: int) -> None:
-        self.value = max(self._low, min(self._high, self.value + direction * self._step))
-        self._show()
-        self.changed.emit(self.value)
+        value = max(self._low, min(self._high, self.value + direction * self._step))
+        if value != self.value:
+            self.value = value
+            self._show()
+            self.changed.emit(value)
 
 
 class Command(QWidget):
@@ -504,7 +519,9 @@ class Command(QWidget):
         label = text(command, 12, mono=True)
         label.setProperty("code", "true")
         label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        copy = button("Copy", kind="link")
+        copy = button("Copied", kind="link")
+        copy.setFixedWidth(copy.fontMetrics().horizontalAdvance("Copied") + 18)
+        copy.setText("Copy")
 
         def run() -> None:
             QGuiApplication.clipboard().setText(command)
@@ -553,8 +570,9 @@ class FindingView(Expander):
         actions = []
         if page_name:
             actions.append(button(f"Open {page_name}", lambda: self.go.emit(self.finding.page)))
-        if ignorable and finding.severity >= Severity.INFO:
-            actions.append(button("Ignore this", lambda: self.ignore.emit(self.finding.id), "link"))
+        self._ignore = button("Ignore this", lambda: self.ignore.emit(self.finding.id), "link") if ignorable else None
+        if self._ignore:
+            actions.append(self._ignore)
         if actions:
             self.content.addLayout(line(*actions, None))
         self.update_finding(finding)
@@ -569,6 +587,8 @@ class FindingView(Expander):
         self._detail.setVisible(bool(finding.detail))
         self._evidence.set(finding.evidence)
         self._evidence.setVisible(bool(finding.evidence))
+        if self._ignore:
+            self._ignore.setVisible(finding.severity >= Severity.INFO)
         key = tuple((s.text, s.command) for s in finding.steps)
         if key != self._steps_key:
             self._steps_key = key
@@ -626,6 +646,11 @@ class TableModel(QAbstractTableModel):
         super().__init__()
         self.columns, self._key, self._tone = columns, key, tone
         self.rows: list = []
+        self._sorted: tuple[int, Qt.SortOrder] | None = None
+
+    def set_sorted(self, section: int, order: Qt.SortOrder) -> None:
+        self._sorted = section, order
+        self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, len(self.columns) - 1)
 
     def set_rows(self, rows: list) -> None:
         fresh = {self._key(row): row for row in rows}
@@ -651,10 +676,16 @@ class TableModel(QAbstractTableModel):
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
         if orientation == Qt.Orientation.Horizontal:
+            title, _, _, right = self.columns[section]
             if role == Qt.ItemDataRole.DisplayRole:
-                return self.columns[section][0]
+                if self._sorted is None or self._sorted[0] != section:
+                    return title
+                arrow = "↑" if self._sorted[1] == Qt.SortOrder.AscendingOrder else "↓"
+                return f"{arrow} {title}" if right else f"{title} {arrow}"
+            if role == Qt.ItemDataRole.InitialSortOrderRole:
+                return Qt.SortOrder.DescendingOrder if right else Qt.SortOrder.AscendingOrder
             if role == Qt.ItemDataRole.TextAlignmentRole:
-                side = Qt.AlignmentFlag.AlignRight if self.columns[section][3] else Qt.AlignmentFlag.AlignLeft
+                side = Qt.AlignmentFlag.AlignRight if right else Qt.AlignmentFlag.AlignLeft
                 return side | Qt.AlignmentFlag.AlignVCenter
         return None
 
@@ -675,7 +706,19 @@ class TableModel(QAbstractTableModel):
         return None
 
 
+class _Flush(QStyledItemDelegate):
+    """Lines the outer cells up with the edges of the panel around the table."""
+
+    def initStyleOption(self, option, index) -> None:
+        super().initStyleOption(option, index)
+        table = self.parent()
+        visible = [i for i in range(index.model().columnCount()) if not table.isColumnHidden(i)]
+        option.rect = option.rect.adjusted(-8 if index.column() == visible[0] else 0, 0, 8 if index.column() == visible[-1] else 0, 0)
+
+
 class Table(QTableView):
+    """A table without scrolling sideways: when there isn't room, the first column shrinks and the last ones are left out."""
+
     def __init__(self, columns, key, stretch: int = 0, widths: dict[int, int] | None = None, tone=None, sort: tuple[int, bool] | None = None,
                  fit: bool = False) -> None:
         super().__init__()
@@ -685,7 +728,8 @@ class Table(QTableView):
         self.proxy.setSortRole(Qt.ItemDataRole.UserRole)
         self.proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.setModel(self.proxy)
-        self._fit = fit
+        self._fit, self._stretch = fit, stretch
+        self.setProperty("fit", fit)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -697,14 +741,21 @@ class Table(QTableView):
         head = self.horizontalHeader()
         head.setHighlightSections(False)
         head.setMinimumSectionSize(50)
-        for index in range(len(columns)):
-            head.setSectionResizeMode(index, QHeaderView.ResizeMode.Stretch if index == stretch else QHeaderView.ResizeMode.Interactive)
-            if widths and index in widths:
-                self.setColumnWidth(index, widths[index])
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        metrics = QFontMetrics(theme.font(13))
+        self._widths = {}
+        for index, spec in enumerate(columns):
+            head.setSectionResizeMode(index, QHeaderView.ResizeMode.Stretch if index == stretch else QHeaderView.ResizeMode.Fixed)
+            if index != stretch:
+                needed = metrics.horizontalAdvance(spec[0] + (" ↓" if sort else "")) + 20
+                self._widths[index] = max(needed, (widths or {}).get(index, 100))
+                self.setColumnWidth(index, self._widths[index])
         if sort:
+            head.sortIndicatorChanged.connect(self.source.set_sorted)
             self.setSortingEnabled(True)
             self.sortByColumn(sort[0], Qt.SortOrder.DescendingOrder if sort[1] else Qt.SortOrder.AscendingOrder)
         if fit:
+            self.setItemDelegate(_Flush(self))
             self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
@@ -712,7 +763,21 @@ class Table(QTableView):
     def set_rows(self, rows: list) -> None:
         self.source.set_rows(rows)
         if self._fit:
-            self.setFixedHeight(32 + 28 * len(rows))
+            self.setFixedHeight(self.horizontalHeader().sizeHint().height() + 28 * len(rows))
+
+    def resizeEvent(self, event) -> None:
+        room = event.size().width() - (150 if self._stretch == 0 else 90)
+        widths = dict(self._widths)
+        if 0 in widths:
+            widths[0] = max(min(130, widths[0]), min(widths[0], room - sum(w for i, w in widths.items() if i)))
+        for index in sorted(widths, reverse=True):
+            if index > 1 and sum(widths.values()) > room:
+                del widths[index]
+        for index in self._widths:
+            self.setColumnHidden(index, index not in widths)
+            if index in widths:
+                self.setColumnWidth(index, widths[index])
+        super().resizeEvent(event)
 
     def wheelEvent(self, event) -> None:
         event.ignore() if self._fit else super().wheelEvent(event)
